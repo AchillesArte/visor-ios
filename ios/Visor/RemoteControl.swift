@@ -59,14 +59,16 @@ final class RemoteControl {
             live.start()
             let seconds = cmd["seconds"] as? Int ?? 40
             var seen = 0
+            var idle = 0
             for _ in 0..<(seconds * 2) {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 for s in live.trail.dropFirst(seen) { note("trail: " + s) }
                 seen = live.trail.count
                 if !live.receivedFormat.isEmpty { note("VIDEO: \(live.receivedFormat)"); break }
-                if !live.active { break }
+                idle = live.active ? 0 : idle + 1
+                if idle >= 6 { break }
             }
-            note("message: \(live.message) active \(live.active) format \(live.receivedFormat)")
+            note("message: \(live.message) active \(live.active) running route \(live.current.rawValue) format \(live.receivedFormat)")
             if cmd["keep"] as? Bool != true { await live.stop() }
         case "sweep":
             let prefix = cmd["prefix"] as? String ?? "172.20.10."

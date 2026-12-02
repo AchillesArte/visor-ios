@@ -84,10 +84,14 @@ final class GlassesLivePreview: ObservableObject {
         attached = false
     }
 
-    func start() {
+    /// The route of the running session. A Wi-Fi failure falls back to Bluetooth without changing the saved route.
+    private(set) var current: PreviewRoute = .bluetooth
+
+    func start(fallback: Bool = false) {
         guard session == nil, let platform else { return }
         guard platform.bluetoothReady else { message = "Connect the glasses first."; return }
-        if route == .personal {
+        current = fallback ? .bluetooth : route
+        if current == .personal {
             guard saveNetwork() else { message = settingsMessage; return }
             hotspotAddress = PersonalNetwork.localAddress
             LocalLinkProbe.primePermission { [weak self] t in DispatchQueue.main.async { self?.diagnostics?(t) } }
@@ -100,14 +104,18 @@ final class GlassesLivePreview: ObservableObject {
         active = true
         trail = []
         startedAt = Date()
-        message = route == .personal ? "Asking the glasses to join “\(network.name)”…" : "Starting the glasses camera…"
-        note("Start: route \(route.rawValue), \(quality), \(bitrate / 1000) kbps, \(frameRate) fps"
+        message = current == .personal ? "Asking the glasses to join “\(network.name)”…" : "Starting the glasses camera…"
+        note("Start: route \(current.rawValue), \(quality), \(bitrate / 1000) kbps, \(frameRate) fps"
              + (hotspotAddress.map { ", this iPhone's hotspot address \($0)" } ?? ", no hotspot address found on this iPhone"))
         _ = stream.notes.observe { [weak self, weak stream] text in
             Task { @MainActor in
                 guard let self, let stream, self.session === stream else { return }
                 self.note(text)
-                if text.hasPrefix("Join reply"), self.route == .personal, let mine = self.hotspotAddress,
+                if self.current != .bluetooth, text.hasPrefix("The glasses could not join") {
+                    await self.fallBack("The glasses could not join the hotspot")
+                    return
+                }
+                if text.hasPrefix("Join reply"), self.current == .personal, let mine = self.hotspotAddress,
                    let theirs = text.components(separatedBy: "address ").last?.components(separatedBy: ",").first,
                    !Self.sameSubnet(mine, theirs) {
                     self.note("Warning: the glasses reported \(theirs), which is not on this iPhone's hotspot (\(mine)). They may still be on another Wi-Fi network.")
@@ -126,9 +134,13 @@ final class GlassesLivePreview: ObservableObject {
                 case .glasses: self.message = "The glasses joined. Opening the video link…"
                 case .camera: self.message = "Starting the glasses camera…"
                 case .failed:
-                    let problem = status.problem == .notServed && self.route == .bluetooth
+                    let problem = status.problem == .notServed && self.current == .bluetooth
                         ? "The glasses refused Bluetooth video. Start Live AI on the glasses, then try again."
                         : Self.explain(status.problem, trail: self.trail)
+                    if self.current != .bluetooth, status.problem != .inCase, status.problem != .notConnected {
+                        await self.fallBack(problem)
+                        return
+                    }
                     await self.stop()
                     self.message = problem
                 case .running: self.message = "Receiving video"
@@ -137,8 +149,19 @@ final class GlassesLivePreview: ObservableObject {
                 }
             }
         }
-        stream.start(.init(mode: .camera, route: route.streamRoute, quality: quality, bitrate: bitrate,
+        stream.start(.init(mode: .camera, route: current.streamRoute, quality: quality, bitrate: bitrate,
                            frameRate: frameRate, autoQuality: autoQuality))
+    }
+
+    /// Wi-Fi failed: keep the user's route setting, but show video over Bluetooth now.
+    private func fallBack(_ why: String) async {
+        guard session != nil, !stopping else { return }
+        note("Falling back to Bluetooth: \(why)")
+        let kept = trail
+        await stop()
+        start(fallback: true)
+        trail = kept + trail
+        message = "Wi-Fi unavailable, so using Bluetooth. " + message
     }
 
     private func note(_ text: String) {
