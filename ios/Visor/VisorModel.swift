@@ -182,6 +182,7 @@ final class VisorModel: ObservableObject {
             Task { @MainActor in self?.apply(s) }
         }
         _ = conn.serviceData.observe { d in
+            if d.serviceId == MediaWifi.service { return } // Network replies can include the passphrase.
             log.record("svc", ["svc": d.serviceId, "type": d.messageType, "len": d.payload.count, "hex": CaptureLog.hex(d.payload, max: 96)])
         }
         _ = conn.warnings.observe { w in log.say("warning: \(w)") }
