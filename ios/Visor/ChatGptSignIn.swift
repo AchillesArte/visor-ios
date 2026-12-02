@@ -111,7 +111,16 @@ final class ChatGptSession: ObservableObject {
         } catch { notice = "Could not remove the saved sign-in." }
     }
 
+    private func reportExpiredSession() {
+        guard account != nil, plan?.account == nil else { return }
+        account = nil
+        models = []
+        notice = "ChatGPT sign-in expired. Sign in again."
+        CompanionNotice.post("sign-in", notice)
+    }
+
     func refresh() async {
+        defer { reportExpiredSession() }
         guard let plan, plan.account != nil else { return }
         do {
             models = try await plan.availableModels()
@@ -120,6 +129,7 @@ final class ChatGptSession: ObservableObject {
     }
 
     func ask(_ text: String, imageJPEG: Data? = nil) async throws -> String {
+        defer { reportExpiredSession() }
         guard let plan, plan.account != nil else { throw PhoneError("Sign in to ChatGPT first.") }
         if models.isEmpty { await refresh() }
         guard !selection.isEmpty else { throw PhoneError("No ChatGPT model is available.") }

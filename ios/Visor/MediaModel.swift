@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Photos
 import SwiftUI
 import UIKit
@@ -41,6 +42,14 @@ final class MediaModel: ObservableObject {
     private weak var connection: GlassesConnection?
     private var operation: Task<Void, Never>?
     private var entries: [String: Capture] = [:]
+    var wifiPath: (any WifiPathProvider)?
+    var wifiName = ""
+    var wifiPassword = ""
+    @Published var prefersWifi = UserDefaults.standard.object(forKey: "gallery.prefersWifi") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(prefersWifi, forKey: "gallery.prefersWifi") }
+    }
+    @Published private(set) var route = ""
+    @Published private(set) var batch = ""
     private var listed = false
     @Published private(set) var captures: [Capture] = []
     @Published private(set) var previews: [String: URL] = [:]
@@ -171,27 +180,110 @@ final class MediaModel: ObservableObject {
         }
     }
 
-    func load(_ capture: Capture) {
-        guard let asset = capture.main else { status = "Original unavailable."; return }
-        imported = nil
-        run("Requesting original…", cancellable: true) { conn in
-            self.imported = try await self.fetch(conn, capture, asset, original: true)
-            return "Original imported to this iPhone."
+    func load(_ capture: Capture) { importCaptures([capture]) }
+
+    private func path(_ conn: GlassesConnection) -> (any WifiPathProvider)? {
+        if let wifiPath { return wifiPath }
+        let network = wifiName.isEmpty ? GalleryWifiPath.savedNetwork() : MediaWifi.Credentials(ssid: wifiName, passphrase: wifiPassword)
+        return network.map { GalleryWifiPath(connection: conn, credentials: $0) }
+    }
+
+    func importCaptures(_ items: [Capture], save: Bool = false) {
+        guard !items.isEmpty else { return }
+        run("Preparing import…", cancellable: true) { conn in
+            if save { try await self.authorizePhotos() }
+            let route = GalleryImportRoute(preferWifi: self.prefersWifi, path: self.path(conn),
+                isWifi: { conn.onAddedWifi }, bluetoothReady: {
+                    for _ in 0..<100 {
+                        try Task.checkCancellation()
+                        if conn.state.link == .ready && !conn.onAddedWifi { return true }
+                        try await Task.sleep(nanoseconds: 150_000_000)
+                    }
+                    return false
+                }, report: { self.route = $0 })
+            self.route = ""
+            defer { self.batch = "" }
+            var count = 0
+            do {
+                for item in items {
+                    try Task.checkCancellation()
+                    self.progress = nil
+                    self.batch = "Item \(count + 1) of \(items.count)"
+                    guard let asset = item.main else { throw GalleryError("Original unavailable.") }
+                    let file = try await self.original(conn, item, asset, route)
+                    self.imported = file
+                    if save { try await self.writePhotos(file) }
+                    count += 1
+                }
+            } catch {
+                await route.release()
+                if error is CancellationError { throw error }
+                throw GalleryError("\(count) of \(items.count) complete. \(error.localizedDescription)")
+            }
+            await route.release()
+            return "\(count) \(count == 1 ? "item" : "items") \(save ? "saved to Photos" : "imported")."
+        }
+    }
+
+    private func original(_ conn: GlassesConnection, _ capture: Capture, _ asset: CaptureAsset, _ route: GalleryImportRoute) async throws -> URL {
+        let key = SHA256.hash(data: Data(asset.id.utf8)).map { String(format: "%02x", $0) }.joined()
+        let folder = VisorModel.documents.appendingPathComponent("Glasses Media")
+        if let existing = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil))?
+            .first(where: { $0.deletingPathExtension().lastPathComponent == key }),
+           let length = try? existing.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+           asset.size > 0, Int64(length) == asset.size { return existing }
+        var queuedForWifi = false
+        return try await route.transfer(queueForWifi: {
+            try Task.checkCancellation()
+            conn.submit { try await CaptureService.requestCapture($0, handle: capture.handle, linkType: 2) }
+            queuedForWifi = true
+        }) {
+            try await self.fetch(conn, capture, asset, original: true, cacheKey: key,
+                                 alreadyRequested: queuedForWifi && conn.onAddedWifi)
+        }
+    }
+
+    func deleteFromGlasses(_ handles: [String]) {
+        guard !handles.isEmpty else { return }
+        run("Deleting from glasses…", cancellable: true) { conn in
+            var removed = 0
+            for handle in handles {
+                try Task.checkCancellation()
+                let replies = conn.serviceData.stream()
+                conn.submit { try await CaptureService.deleteCapture($0, handle: handle) }
+                let accepted = try await withTimeoutOrNil(10_000) { () async throws -> Bool in
+                    for await reply in replies where reply.serviceId == CaptureService.id {
+                        let message = String(decoding: reply.payload, as: UTF8.self).trimmingCharacters(in: .controlCharacters)
+                        if reply.messageType == CaptureService.deleteOK && message == handle { return true }
+                        if reply.messageType == CaptureService.deleteFail && (message == handle || message.hasPrefix(handle + ":")) { return false }
+                    }
+                    throw CancellationError()
+                }
+                guard accepted == true else { throw GalleryError("Deleted \(removed). Next deletion unconfirmed. Refresh to check.") }
+                self.captures.removeAll { $0.handle == handle }
+                self.entries.removeValue(forKey: handle)
+                removed += 1
+            }
+            return "Deleted \(removed) from the glasses."
         }
     }
 
     private func fetch(_ conn: GlassesConnection, _ capture: Capture, _ asset: CaptureAsset,
-                       original: Bool, cacheKey: String? = nil) async throws -> URL {
-        conn.submit { dx in
-            if original { try await CaptureService.requestCapture(dx, handle: capture.handle) }
-            else { try await CaptureService.requestAsset(dx, handle: capture.handle, assetId: asset.id) }
+                       original: Bool, cacheKey: String? = nil, alreadyRequested: Bool = false) async throws -> URL {
+        let linkType = conn.onAddedWifi ? 2 : 1
+        if !alreadyRequested {
+            conn.submit { dx in
+                if original { try await CaptureService.requestCapture(dx, handle: capture.handle, linkType: linkType) }
+                else { try await CaptureService.requestAsset(dx, handle: capture.handle, assetId: asset.id) }
+            }
         }
         do {
             var deadline = Date().addingTimeInterval(original ? 120 : 20)
             var previous: Int64 = -1
             while Date() < deadline {
                 try Task.checkCancellation()
-                guard conn.state.link == .ready else { throw GalleryError("The glasses disconnected.") }
+                guard conn.state.link == .ready else { throw GalleryTransportError(message: "The glasses disconnected.") }
+                if linkType == 2 && !conn.onAddedWifi { throw GalleryTransportError(message: "Wi-Fi disconnected.") }
                 while let delivery = receiver.received.tryReceive() {
                     if delivery.offer.uuid == asset.id {
                         return try keep(delivery, video: original && capture.isVideo, original: original, cacheKey: cacheKey)
@@ -200,12 +292,12 @@ final class MediaModel: ObservableObject {
                 }
                 if let item = await receiver.transfers.first(where: { $0.uuid == asset.id }), item.size > 0 {
                     progress = Double(item.received) / Double(item.size)
-                    status = "\(airshipSizeWords(item.received)) of \(airshipSizeWords(item.size))"
+                    status = "\(airshipSizeWords(item.received)) of \(airshipSizeWords(item.size)) · \(String(format: "%.2f", Double(item.bytesPerSecond) / 1_000_000)) MB/s"
                     if item.received > previous { previous = item.received; deadline = Date().addingTimeInterval(120) }
                 }
                 try await Task.sleep(nanoseconds: 150_000_000)
             }
-            throw GalleryError("The glasses stopped sending this file. Try the import again.")
+            throw GalleryTransportError(message: "The glasses stopped sending this file.")
         } catch {
             try? await receiver.abandon()
             throw error
@@ -217,6 +309,9 @@ final class MediaModel: ObservableObject {
         guard delivery.verified, delivery.offer.namespace == NAMESPACE_MEDIA, delivery.offer.size > 0 else {
             throw GalleryError("The transfer failed its size or checksum check.")
         }
+        guard try delivery.file.resourceValues(forKeys: [.fileSizeKey]).fileSize.map(Int64.init) == delivery.offer.size else {
+            throw GalleryError("Received length differs from the Airship offer.")
+        }
         let reader = try FileHandle(forReadingFrom: delivery.file)
         defer { try? reader.close() }
         guard let head = try reader.read(upToCount: 16), let format = MediaImportFiles.format(head),
@@ -227,9 +322,26 @@ final class MediaModel: ObservableObject {
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let url = folder.appendingPathComponent(cacheKey ?? UUID().uuidString)
             .appendingPathExtension(format.rawValue)
-        try? fm.removeItem(at: url)
-        try FileManager.default.moveItem(at: delivery.file, to: url)
+        if fm.fileExists(atPath: url.path) {
+            _ = try fm.replaceItemAt(url, withItemAt: delivery.file)
+        } else {
+            try fm.moveItem(at: delivery.file, to: url)
+        }
         return url
+    }
+
+    private func authorizePhotos() async throws {
+        let permission = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard permission == .authorized || permission == .limited else { throw GalleryError("Allow Visor to add items to Photos in Settings.") }
+    }
+
+    private func writePhotos(_ file: URL) async throws {
+        let key = "gallery.saved." + file.lastPathComponent
+        if UserDefaults.standard.bool(forKey: key) { return }
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetCreationRequest.forAsset().addResource(with: file.pathExtension == "mp4" ? .video : .photo, fileURL: file, options: nil)
+        }
+        UserDefaults.standard.set(true, forKey: key)
     }
 
     func saveToPhotos() {
@@ -237,16 +349,9 @@ final class MediaModel: ObservableObject {
         busy = true
         Task {
             defer { busy = false }
-            let permission = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-            guard permission == .authorized || permission == .limited else {
-                status = "Allow Visor to add photos in Settings, or share the original."
-                return
-            }
             do {
-                try await PHPhotoLibrary.shared().performChanges {
-                    PHAssetCreationRequest.forAsset().addResource(with: imported.pathExtension == "mp4" ? .video : .photo,
-                                                                  fileURL: imported, options: nil)
-                }
+                try await authorizePhotos()
+                try await writePhotos(imported)
                 status = "Saved to Photos."
             } catch { status = error.localizedDescription }
         }

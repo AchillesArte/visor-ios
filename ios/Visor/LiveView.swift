@@ -2,15 +2,6 @@ import SwiftUI
 import AVFoundation
 import VisorCore
 
-/// This app is signed without the Hotspot Configuration entitlement.
-private final class UnavailableDirectGroup: MediaWifiGroupPlatform {
-    let wifiFrequency = 0
-    var lastGroupFrequency = 0
-    func openChannel(onDrop: @escaping () -> Void) throws -> any MediaWifiGroupChannel {
-        throw MediaWifiFailure.groupUnavailable("iOS does not host Wi-Fi Direct groups.", stuck: false)
-    }
-}
-
 @MainActor
 final class GlassesLivePreview: ObservableObject {
     @Published private(set) var active = false
@@ -21,6 +12,26 @@ final class GlassesLivePreview: ObservableObject {
     @Published var bitrate = 2_000_000
     @Published var frameRate = 30
     @Published var autoQuality = false
+
+    @Published var route = PreviewRoute(rawValue: UserDefaults.standard.string(forKey: "previewRoute") ?? "") ?? .bluetooth {
+        didSet { UserDefaults.standard.set(route.rawValue, forKey: "previewRoute") }
+    }
+    @Published var network = PersonalNetwork.saved() ?? PersonalNetwork()
+    @Published private(set) var joining: MediaWifi.Credentials?
+    @Published private(set) var hotspotAddress: String?
+    @Published private(set) var settingsMessage = ""
+    private var manual: ManualHotspot?
+
+    func joined() { manual?.confirmed = true }
+
+    @discardableResult func saveNetwork() -> Bool {
+        guard network.valid else {
+            settingsMessage = "Enter a hotspot name (1–32 bytes) and an 8–63 character ASCII password."
+            return false
+        }
+        do { try network.save(); settingsMessage = "Saved on this iPhone."; return true }
+        catch { settingsMessage = "Could not save the hotspot in Keychain."; return false }
+    }
 
     fileprivate let display = PreviewDecoder()
     lazy var receiver = MediaStreamReceiver(onEvent: { [weak self] event in
@@ -41,11 +52,15 @@ final class GlassesLivePreview: ObservableObject {
     private var stopping = false
 
     func attach(_ conn: GlassesConnection, store: any IdentityStore, hosts: any SessionHostFactory) {
+        let adapter = ManualHotspot(hosts: hosts) { [weak self] in self?.joining = $0 }
+        manual = adapter
         platform = VisorMediaLivePlatform(connection: conn, receiver: receiver, store: store, hosts: hosts,
-                                          wifiOn: { false }, wifiDirectAllowed: { false },
-                                          makeGroup: { MediaWifiGroup(platform: UnavailableDirectGroup(), delay: { ms in
-                                              try await Task.sleep(for: .milliseconds(ms))
-                                          }) })
+                                          softAP: adapter, wifiOn: { true }, wifiDirectAllowed: { true },
+                                          makeGroup: { [weak self] in
+            let network = self?.network ?? PersonalNetwork()
+            let credentials = MediaWifi.Credentials(ssid: network.name, passphrase: network.password)
+            return MediaWifiGroup(platform: ExistingNetworkGroup(credentials), delay: { _ in })
+        })
         attached = true
     }
 
@@ -57,6 +72,10 @@ final class GlassesLivePreview: ObservableObject {
     func start() {
         guard session == nil, let platform else { return }
         guard platform.bluetoothReady else { message = "Connect the glasses first."; return }
+        if route == .personal {
+            guard saveNetwork() else { message = settingsMessage; return }
+            hotspotAddress = PersonalNetwork.localAddress
+        }
         display.reset()
         let stream = MediaLiveStream(platform: platform, receiver: receiver, now: {
             Int64(Date().timeIntervalSince1970 * 1_000)
@@ -73,7 +92,7 @@ final class GlassesLivePreview: ObservableObject {
                 guard let self, let stream, self.session === stream, !self.stopping else { return }
                 switch status.phase {
                 case .failed:
-                    let problem = status.problem == .notServed
+                    let problem = status.problem == .notServed && self.route == .bluetooth
                         ? "The glasses refused Bluetooth video. Start Live AI on the glasses, then try again."
                         : "Stream failed: " + (status.problem?.rawValue ?? "unknown reason")
                     await self.stop()
@@ -84,7 +103,7 @@ final class GlassesLivePreview: ObservableObject {
                 }
             }
         }
-        stream.start(.init(mode: .camera, route: .bluetooth, quality: quality, bitrate: bitrate,
+        stream.start(.init(mode: .camera, route: route.streamRoute, quality: quality, bitrate: bitrate,
                            frameRate: frameRate, autoQuality: autoQuality))
     }
 
@@ -262,12 +281,7 @@ struct LiveView: View {
                     Button("Start live view") { preview.start() }.disabled(!preview.attached)
                 }
             }
-            Section("Connection") {
-                LabeledContent("Route", value: "Bluetooth")
-                Label("Glasses hotspot", systemImage: "wifi").disabled(true).foregroundStyle(.secondary)
-                Text("This build lacks the Hotspot Configuration entitlement. Bluetooth video requires a streaming session on the glasses.")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
+            HotspotFields(preview: preview)
             Section("Stream quality") {
                 Toggle("Auto quality", isOn: $preview.autoQuality)
                 Group {
@@ -291,7 +305,7 @@ struct LiveView: View {
         .navigationTitle("Live view")
         .onDisappear { Task { await preview.stop() } }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { Task { await preview.stop() } }
+            if phase == .background && preview.joining == nil { Task { await preview.stop() } }
         }
     }
 }

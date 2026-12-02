@@ -4,10 +4,11 @@ import VisorCore
 
 @MainActor
 final class PhoneAssistant: ObservableObject, Responder {
+    let vision = PhoneVision()
     let focus = PhoneVoiceFocus()
     @Published var enabled = true {
         didSet {
-            if !enabled { pending?.cancel(); pending = nil }
+            if !enabled { cancelPending() }
             guard let mux, registered else { return }
             Task { try? await resources(mux) }
         }
@@ -17,6 +18,7 @@ final class PhoneAssistant: ObservableObject, Responder {
     private weak var mux: DataXConnection?
     private var message = 0, stream = 0
     private var client = "", session = ""
+    private var answerGeneration = UUID()
     private var pending: Task<Void, Never>?
     private var interaction = "", audioStream = ""
     private var mic = GlassesMicrophone()
@@ -57,9 +59,14 @@ final class PhoneAssistant: ObservableObject, Responder {
         try await mux.send(id, payload, messageType: type, serviceId: Oxide.SVC_ASSISTANT)
     }
 
-    func reset() {
+    private func cancelPending() {
+        answerGeneration = UUID()
         pending?.cancel()
         pending = nil
+    }
+
+    func reset() {
+        cancelPending()
         clearMic()
         mux = nil
         registered = false
@@ -179,6 +186,16 @@ final class PhoneAssistant: ObservableObject, Responder {
     }
 
     private func answer(_ deviceWords: String, id: String, stream: String, simple: Bool, output: AssistantReply) async {
+        guard !Task.isCancelled else { return }
+        let generation = UUID()
+        answerGeneration = generation
+        let background = AnswerBackgroundTime { [weak self] in
+            guard let self, self.answerGeneration == generation else { return }
+            self.pending?.cancel()
+            self.pending = nil
+            self.status = "Background time expired. Ask again."
+        }
+        defer { background.end() }
         let keepAlive = Task {
             var seq: Int32 = 1
             while !Task.isCancelled {
@@ -202,6 +219,7 @@ final class PhoneAssistant: ObservableObject, Responder {
             guard !words.isEmpty else { throw PhoneError("No question was recognised.") }
             let answer: String
             if let local = try await focus.answer(words) { answer = local }
+            else if let visual = try await vision.answer(words) { answer = visual }
             else { answer = try await ChatGptSession.shared.ask(words) }
             try Task.checkCancellation()
             let speech = try await PhoneSpeech.encode(String(answer.prefix(1000)))

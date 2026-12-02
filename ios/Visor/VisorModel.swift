@@ -43,10 +43,13 @@ final class VisorModel: ObservableObject {
     static var documents: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
     static var identityDir: URL { documents.appendingPathComponent("identity", isDirectory: true) }
 
+    let status = GlassesStatus()
+    private var autoConnectPaused = false
+
     init() {
         ExternalAccessoryLink.watch()
         NotificationCenter.default.addObserver(forName: .EAAccessoryDidConnect, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.refreshAccessories(); self?.say("accessory connected") }
+            Task { @MainActor in self?.refreshAccessories(); self?.say("accessory connected"); self?.connectIfAvailable() }
         }
         NotificationCenter.default.addObserver(forName: .EAAccessoryDidDisconnect, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.refreshAccessories(); self?.say("accessory disconnected") }
@@ -59,6 +62,13 @@ final class VisorModel: ObservableObject {
         refreshAccessories()
         refreshIdentity()
         refreshCaptures()
+    }
+
+    func connectIfAvailable() {
+        guard !autoConnectPaused, conn == nil, let store,
+              let owner = try? store.chosen(), !owner.privateKeyPem.isEmpty,
+              ExternalAccessoryLink.accessories().contains(where: { $0.protocols.contains(META_EA_PROTOCOL) }) else { return }
+        connect()
     }
 
     func say(_ text: String) {
@@ -116,28 +126,34 @@ final class VisorModel: ObservableObject {
         catch { say("identity backup failed (\(error)); not connecting without one"); return false }
     }
 
+    private func connectionError(_ message: String) {
+        reason = message
+        status.recordError(message)
+    }
+
     func connect() {
+        autoConnectPaused = false
         guard conn == nil else {
             reason = "A connection session is already active."
             return
         }
         guard let store else {
-            reason = "The identity Keychain is unavailable."
+            connectionError("The identity Keychain is unavailable.")
             return
         }
         let bundle: IdentityBundle
         do {
             guard let chosen = try store.chosen() else {
-                reason = "No owner identity is set up on this iPhone."
+                connectionError("No owner identity is set up on this iPhone.")
                 return
             }
             bundle = chosen
         } catch {
-            reason = "The saved owner identity could not be read."
+            connectionError("The saved owner identity could not be read.")
             return
         }
         guard backupIdentity() else {
-            reason = "The identity backup failed. See the log for details."
+            connectionError("The identity backup failed. See the log for details.")
             return
         }
         reason = "Opening the glasses connection?"
@@ -151,7 +167,7 @@ final class VisorModel: ObservableObject {
         let drive = RlDriveResponder()
         let focus = PhoneFocusResponder()
         media = MediaModel()
-        let factory = RealSessionHostFactory(
+        let factory = companionHostFactory(
             transports: { link in
                 switch link {
                 case .bluetooth:
@@ -171,17 +187,23 @@ final class VisorModel: ObservableObject {
         self.hearing = hearing
         focus.hearing = hearing
         assistant.focus.hearing = hearing
+        assistant.vision.media = media
+        assistant.vision.connection = conn
         let settings = GlassesSettings(conn, drive)
         livePreview.attach(conn, store: store, hosts: factory)
         self.conn = conn; self.settings = settings
 
-        _ = conn.stateUpdates.observe { [weak self] s in
+        _ = conn.stateUpdates.observe { [weak self, weak conn] s in
             var f: [String: Any] = ["link": s.link.rawValue, "reason": s.reason]
             if let d = s.diagnosis { f["diagnosis"] = d.rawValue }
             log.record("state", f)
-            Task { @MainActor in self?.apply(s) }
+            Task { @MainActor in
+                guard let self, let conn, self.conn === conn else { return }
+                self.apply(s)
+            }
         }
         _ = conn.serviceData.observe { d in
+            if d.serviceId == MediaWifi.service { return } // Network replies can include the passphrase.
             log.record("svc", ["svc": d.serviceId, "type": d.messageType, "len": d.payload.count, "hex": CaptureLog.hex(d.payload, max: 96)])
         }
         _ = conn.warnings.observe { w in log.say("warning: \(w)") }
@@ -195,6 +217,7 @@ final class VisorModel: ObservableObject {
     }
 
     private func apply(_ s: GlassesState) {
+        status.update(s)
         let l = s.link.rawValue
         if s.link == .ready, l != link, let conn { assistant.attach(conn) }
         if s.link != .ready, link == "READY" { assistant.reset() }
@@ -244,6 +267,7 @@ final class VisorModel: ObservableObject {
     }
 
     func disconnect() {
+        autoConnectPaused = true
         guard let conn else { return }
         let log = self.log
         Task {
@@ -255,6 +279,7 @@ final class VisorModel: ObservableObject {
             log?.close()
             self.hearing = nil
             self.conn = nil; self.settings = nil
+            status.disconnect()
             link = "DISCONNECTED"
             refreshCaptures()
         }

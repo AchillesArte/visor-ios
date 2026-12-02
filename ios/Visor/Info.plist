@@ -38,6 +38,7 @@
 	<array>
 		<string>external-accessory</string>
 		<string>bluetooth-central</string>
+		<string>audio</string>
 	</array>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Save the photos and videos you import from your glasses.</string>
