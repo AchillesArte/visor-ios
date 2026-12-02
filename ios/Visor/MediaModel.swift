@@ -192,62 +192,47 @@ final class MediaModel: ObservableObject {
         guard !items.isEmpty else { return }
         run("Preparing import…", cancellable: true) { conn in
             if save { try await self.authorizePhotos() }
-            let path = self.prefersWifi && !conn.onAddedWifi ? self.path(conn) : nil
-            var owned: GalleryWifiPath?
-            self.route = conn.onAddedWifi ? "Wi-Fi" : (self.prefersWifi ? "Bluetooth · Wi-Fi unavailable" : "Bluetooth")
+            let route = GalleryImportRoute(preferWifi: self.prefersWifi, path: self.path(conn),
+                isWifi: { conn.onAddedWifi }, bluetoothReady: {
+                    for _ in 0..<100 {
+                        try Task.checkCancellation()
+                        if conn.state.link == .ready && !conn.onAddedWifi { return true }
+                        try await Task.sleep(nanoseconds: 150_000_000)
+                    }
+                    return false
+                }, report: { self.route = $0 })
+            self.route = ""
             defer { self.batch = "" }
             var count = 0
             do {
-                if let path {
-                    self.status = "Connecting over Wi-Fi…"
-                    owned = path as? GalleryWifiPath
-                    do {
-                        try await path.ensureJoined()
-                        guard conn.onAddedWifi else { throw GalleryError("Wi-Fi transport unavailable.") }
-                        self.route = "Wi-Fi"
-                    } catch {
-                        try Task.checkCancellation()
-                        await owned?.close()
-                        owned = nil
-                        self.route = "Bluetooth fallback · " + error.localizedDescription
-                    }
-                }
                 for item in items {
                     try Task.checkCancellation()
                     self.progress = nil
                     self.batch = "Item \(count + 1) of \(items.count)"
                     guard let asset = item.main else { throw GalleryError("Original unavailable.") }
-                    let file: URL
-                    do { file = try await self.original(conn, item, asset) }
-                    catch {
-                        try Task.checkCancellation()
-                        guard owned != nil, conn.state.link == .ready else { throw error }
-                        await owned?.close()
-                        owned = nil
-                        guard !conn.onAddedWifi else { throw error }
-                        self.route = "Bluetooth fallback · Wi-Fi interrupted"
-                        file = try await self.original(conn, item, asset)
-                    }
+                    let file = try await self.original(conn, item, asset, route)
                     self.imported = file
                     if save { try await self.writePhotos(file) }
                     count += 1
                 }
             } catch {
-                await owned?.close()
+                await route.release()
                 if error is CancellationError { throw error }
                 throw GalleryError("\(count) of \(items.count) complete. \(error.localizedDescription)")
             }
-            await owned?.close()
+            await route.release()
             return "\(count) \(count == 1 ? "item" : "items") \(save ? "saved to Photos" : "imported")."
         }
     }
 
-    private func original(_ conn: GlassesConnection, _ capture: Capture, _ asset: CaptureAsset) async throws -> URL {
+    private func original(_ conn: GlassesConnection, _ capture: Capture, _ asset: CaptureAsset, _ route: GalleryImportRoute) async throws -> URL {
         let key = SHA256.hash(data: Data(asset.id.utf8)).map { String(format: "%02x", $0) }.joined()
         let folder = VisorModel.documents.appendingPathComponent("Glasses Media")
         if let existing = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil))?
-            .first(where: { $0.deletingPathExtension().lastPathComponent == key }) { return existing }
-        return try await fetch(conn, capture, asset, original: true, cacheKey: key)
+            .first(where: { $0.deletingPathExtension().lastPathComponent == key }),
+           let length = try? existing.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+           asset.size > 0, Int64(length) == asset.size { return existing }
+        return try await route.transfer { try await self.fetch(conn, capture, asset, original: true, cacheKey: key) }
     }
 
     func deleteFromGlasses(_ handles: [String]) {
@@ -287,7 +272,8 @@ final class MediaModel: ObservableObject {
             var previous: Int64 = -1
             while Date() < deadline {
                 try Task.checkCancellation()
-                guard conn.state.link == .ready else { throw GalleryError("The glasses disconnected.") }
+                guard conn.state.link == .ready else { throw GalleryTransportError(message: "The glasses disconnected.") }
+                if linkType == 2 && !conn.onAddedWifi { throw GalleryTransportError(message: "Wi-Fi disconnected.") }
                 while let delivery = receiver.received.tryReceive() {
                     if delivery.offer.uuid == asset.id {
                         return try keep(delivery, video: original && capture.isVideo, original: original, cacheKey: cacheKey)
@@ -301,7 +287,7 @@ final class MediaModel: ObservableObject {
                 }
                 try await Task.sleep(nanoseconds: 150_000_000)
             }
-            throw GalleryError("The glasses stopped sending this file. Try the import again.")
+            throw GalleryTransportError(message: "The glasses stopped sending this file.")
         } catch {
             try? await receiver.abandon()
             throw error
@@ -313,6 +299,9 @@ final class MediaModel: ObservableObject {
         guard delivery.verified, delivery.offer.namespace == NAMESPACE_MEDIA, delivery.offer.size > 0 else {
             throw GalleryError("The transfer failed its size or checksum check.")
         }
+        guard try delivery.file.resourceValues(forKeys: [.fileSizeKey]).fileSize.map(Int64.init) == delivery.offer.size else {
+            throw GalleryError("Received length differs from the Airship offer.")
+        }
         let reader = try FileHandle(forReadingFrom: delivery.file)
         defer { try? reader.close() }
         guard let head = try reader.read(upToCount: 16), let format = MediaImportFiles.format(head),
@@ -323,8 +312,11 @@ final class MediaModel: ObservableObject {
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let url = folder.appendingPathComponent(cacheKey ?? UUID().uuidString)
             .appendingPathExtension(format.rawValue)
-        try? fm.removeItem(at: url)
-        try FileManager.default.moveItem(at: delivery.file, to: url)
+        if fm.fileExists(atPath: url.path) {
+            _ = try fm.replaceItemAt(url, withItemAt: delivery.file)
+        } else {
+            try fm.moveItem(at: delivery.file, to: url)
+        }
         return url
     }
 

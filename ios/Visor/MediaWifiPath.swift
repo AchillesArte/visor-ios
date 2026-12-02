@@ -1,12 +1,6 @@
 import Foundation
 import VisorCore
 
-@MainActor
-protocol WifiPathProvider: AnyObject {
-    var phoneAddress: String? { get }
-    func ensureJoined() async throws
-}
-
 enum GalleryWifiError: LocalizedError {
     case unavailable(String)
     var errorDescription: String? {
@@ -53,7 +47,7 @@ final class GalleryWifiPath: WifiPathProvider {
         guard move.ok, switched else { throw GalleryWifiError.unavailable("Wi-Fi link switch failed.") }
     }
 
-    func close() async {
+    func release() async {
         if switched { _ = await connection.dropWifi() }
         if joined && !connection.onAddedWifi {
             connection.submit { try await $0.sendOnService(MediaWifi.service, MediaWifi.leaveAccessPoint, []) }
