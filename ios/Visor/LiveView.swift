@@ -90,6 +90,7 @@ final class GlassesLivePreview: ObservableObject {
         if route == .personal {
             guard saveNetwork() else { message = settingsMessage; return }
             hotspotAddress = PersonalNetwork.localAddress
+            LocalLinkProbe.primePermission { [weak self] t in DispatchQueue.main.async { self?.diagnostics?(t) } }
         }
         display.reset()
         let stream = MediaLiveStream(platform: platform, receiver: receiver, now: {

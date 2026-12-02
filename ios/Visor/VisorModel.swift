@@ -177,6 +177,7 @@ final class VisorModel: ObservableObject {
                     }
                 case let .wifi(h, p):
                     log.say("wifi: dial \(h):\(p)")
+                    LocalLinkProbe.run(host: h, port: p) { log.say($0) }
                     return TcpTransport(host: h, port: p, wireLog: log)
                 }
             },
