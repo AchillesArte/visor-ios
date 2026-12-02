@@ -179,6 +179,8 @@ final class PhoneAssistant: ObservableObject, Responder {
     }
 
     private func answer(_ deviceWords: String, id: String, stream: String, simple: Bool, output: AssistantReply) async {
+        let background = AnswerBackgroundTime { [weak self] in self?.pending?.cancel(); self?.pending = nil }
+        defer { background.end() }
         let keepAlive = Task {
             var seq: Int32 = 1
             while !Task.isCancelled {
