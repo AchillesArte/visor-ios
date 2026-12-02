@@ -165,6 +165,12 @@ final class GlassesLivePreview: ObservableObject {
         note("Falling back to Bluetooth: \(why)")
         let kept = trail
         await stop()
+        // Stopping the Wi-Fi session starts the Bluetooth reconnect; it is not instant. Wait for it.
+        message = "Wi-Fi failed. Reconnecting Bluetooth…"
+        for _ in 0..<40 where platform?.bluetoothReady != true {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        note("Bluetooth " + (platform?.bluetoothReady == true ? "back" : "still not ready after 20 s"))
         start(fallback: true)
         trail = kept + trail
         message = "Wi-Fi unavailable, so using Bluetooth. " + message

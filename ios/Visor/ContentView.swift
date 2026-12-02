@@ -44,12 +44,15 @@ struct ContentView: View {
     }
 
     private var ready: Bool { model.link == "READY" }
+    /// Bluetooth steps aside on purpose while video runs over Wi-Fi. That is a working state, not a disconnect.
+    private var onWifi: Bool { !ready && model.conn?.paused == true }
     private var statusCard: some View {
         let state = model.conn?.state
-        let device = ready ? state?.device : nil
+        let device = ready || onWifi ? state?.device : nil
         return VStack(alignment: .leading, spacing: 16) {
-            Label(model.link.capitalized, systemImage: ready ? "checkmark.circle.fill" : "circle")
-                .font(.system(.subheadline, design: .monospaced)).foregroundStyle(ready ? Color.green : accent)
+            Label(onWifi ? "Connected over Wi-Fi" : model.link.capitalized,
+                  systemImage: ready || onWifi ? "checkmark.circle.fill" : "circle")
+                .font(.system(.subheadline, design: .monospaced)).foregroundStyle(ready || onWifi ? Color.green : accent)
             Text(state?.info?.model ?? "Glasses").font(.largeTitle.bold())
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 24) { readings(device) }
