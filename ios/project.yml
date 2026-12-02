@@ -1,0 +1,45 @@
+# XcodeGen spec for the Visor iOS app. CI runs `xcodegen generate` here, then builds an UNSIGNED IPA
+# (.github/workflows/ios.yml). Sideloadly signs it on Windows with a free Apple ID, so entitlements stay EMPTY.
+name: Visor
+options:
+  bundleIdPrefix: com.danielsaunders
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+packages:
+  VisorCore:
+    path: ../VisorCore
+targets:
+  Visor:
+    type: application
+    platform: iOS
+    sources:
+      - path: Visor
+        excludes:
+          - "Info.plist"
+          - "Visor.entitlements"
+    dependencies:
+      - package: VisorCore
+        product: VisorCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.danielsaunders.visor
+        PRODUCT_NAME: Visor
+        INFOPLIST_FILE: Visor/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: Visor/Visor.entitlements
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ENABLE_BITCODE: NO
+schemes:
+  Visor:
+    build:
+      targets:
+        Visor: all
+    run:
+      config: Debug
+    archive:
+      config: Release

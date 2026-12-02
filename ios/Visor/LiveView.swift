@@ -1,0 +1,297 @@
+import SwiftUI
+import AVFoundation
+import VisorCore
+
+/// This app is signed without the Hotspot Configuration entitlement.
+private final class UnavailableDirectGroup: MediaWifiGroupPlatform {
+    let wifiFrequency = 0
+    var lastGroupFrequency = 0
+    func openChannel(onDrop: @escaping () -> Void) throws -> any MediaWifiGroupChannel {
+        throw MediaWifiFailure.groupUnavailable("iOS does not host Wi-Fi Direct groups.", stuck: false)
+    }
+}
+
+@MainActor
+final class GlassesLivePreview: ObservableObject {
+    @Published private(set) var active = false
+    @Published private(set) var message = "Stopped"
+    @Published private(set) var receivedFormat = ""
+    @Published private(set) var attached = false
+    @Published var quality: MediaStreamQuality.Quality = .high
+    @Published var bitrate = 2_000_000
+    @Published var frameRate = 30
+    @Published var autoQuality = false
+
+    fileprivate let display = PreviewDecoder()
+    lazy var receiver = MediaStreamReceiver(onEvent: { [weak self] event in
+        switch event {
+        case .video: break
+        case let .control(message) where message.info.messageType == MediaStreamProto.MessageType.codecConfigurationUpdateRequest.rawValue: break
+        default: return
+        }
+        // DataX emits complete access units in order. Preserve that order on the display thread.
+        DispatchQueue.main.async {
+            guard let self, self.active, !self.stopping else { return }
+            self.display.consume(event)
+        }
+    })
+
+    private var platform: VisorMediaLivePlatform?
+    private var session: MediaLiveStream?
+    private var stopping = false
+
+    func attach(_ conn: GlassesConnection, store: any IdentityStore, hosts: any SessionHostFactory) {
+        platform = VisorMediaLivePlatform(connection: conn, receiver: receiver, store: store, hosts: hosts,
+                                          wifiOn: { false }, wifiDirectAllowed: { false },
+                                          makeGroup: { MediaWifiGroup(platform: UnavailableDirectGroup(), delay: { ms in
+                                              try await Task.sleep(for: .milliseconds(ms))
+                                          }) })
+        attached = true
+    }
+
+    func detach() {
+        platform = nil
+        attached = false
+    }
+
+    func start() {
+        guard session == nil, let platform else { return }
+        guard platform.bluetoothReady else { message = "Connect the glasses first."; return }
+        display.reset()
+        let stream = MediaLiveStream(platform: platform, receiver: receiver, now: {
+            Int64(Date().timeIntervalSince1970 * 1_000)
+        })
+        session = stream
+        active = true
+        message = "Starting the glasses camera…"
+        display.needKeyframe = { [weak stream] in stream?.requestKeyframe() }
+        receivedFormat = ""
+        display.reportFormat = { [weak self] info in self?.receivedFormat = info }
+        display.problem = { [weak self] problem in self?.message = problem }
+        _ = stream.statuses.observe { [weak self, weak stream] status in
+            Task { @MainActor in
+                guard let self, let stream, self.session === stream, !self.stopping else { return }
+                switch status.phase {
+                case .failed:
+                    let problem = status.problem == .notServed
+                        ? "The glasses refused Bluetooth video. Start Live AI on the glasses, then try again."
+                        : "Stream failed: " + (status.problem?.rawValue ?? "unknown reason")
+                    await self.stop()
+                    self.message = problem
+                case .running: self.message = "Receiving video"
+                case .restarting: self.message = "Reconnecting to the camera…"
+                default: break
+                }
+            }
+        }
+        stream.start(.init(mode: .camera, route: .bluetooth, quality: quality, bitrate: bitrate,
+                           frameRate: frameRate, autoQuality: autoQuality))
+    }
+
+    func stop() async {
+        guard let stream = session else { return }
+        stopping = true
+        stream.stop()
+        await stream.waitForStop()
+        guard self.session === stream else { return }
+        session = nil
+        active = false
+        stopping = false
+        message = "Stopped"
+        receivedFormat = ""
+        display.reset()
+    }
+}
+
+@MainActor
+fileprivate final class PreviewDecoder {
+    let layer = AVSampleBufferDisplayLayer()
+    var needKeyframe: (() -> Void)?
+    var problem: ((String) -> Void)?
+    var reportFormat: ((String) -> Void)?
+    private var codec: MediaVideoCodec?
+    private var parameterSets = [Int: [UInt8]]()
+    private var format: CMVideoFormatDescription?
+    private var waitingForKeyframe = true
+
+    init() { layer.videoGravity = .resizeAspect }
+
+    func reset() {
+        layer.flushAndRemoveImage()
+        codec = nil
+        format = nil
+        parameterSets.removeAll()
+        waitingForKeyframe = true
+    }
+
+    func consume(_ event: MediaReceiveEvent) {
+        switch event {
+        case let .control(message):
+            guard message.info.messageType == MediaStreamProto.MessageType.codecConfigurationUpdateRequest.rawValue,
+                  let fields = try? Wire.parse(message.payload), fields.varint(2) != 1 else { return }
+            let config = fields.bytes(3)
+            if let next = MediaVideoCodec.detect(config) { _ = updateFormat(mediaAnnexBUnits(config), next) }
+        case let .video(_, pts, bytes, _, detected):
+            let units = mediaAnnexBUnits(bytes)
+            let next = codec ?? detected
+            guard let format = updateFormat(units, next) else {
+                needKeyframe?()
+                return
+            }
+            if layer.status == .failed {
+                problem?("The video decoder lost the frame sequence. Waiting for a keyframe.")
+                layer.flush()
+                waitingForKeyframe = true
+            }
+            guard layer.isReadyForMoreMediaData else { waitingForKeyframe = true; return }
+            if waitingForKeyframe && !next.isKeyFrame(bytes) { needKeyframe?(); return }
+            // avc1/hvc1 carry parameter sets in the format description. The sample
+            // contains the remaining access-unit NALs with four-byte length prefixes.
+            var payload = [UInt8]()
+            payload.reserveCapacity(bytes.count)
+            for unit in units where !next.isParameterSet(unit) {
+                var length = UInt32(unit.count).bigEndian
+                withUnsafeBytes(of: &length) { payload.append(contentsOf: $0) }
+                payload.append(contentsOf: unit)
+            }
+            guard let sample = Self.sample(payload, pts: pts, format: format) else { return }
+            layer.enqueue(sample)
+            waitingForKeyframe = false
+        default: break
+        }
+    }
+
+    private func updateFormat(_ units: [[UInt8]], _ next: MediaVideoCodec) -> CMVideoFormatDescription? {
+        if codec != next { reset(); codec = next }
+        for unit in units where next.isParameterSet(unit) {
+            let key = Int(next == .hevc ? (unit[0] >> 1) & 63 : unit[0] & 31)
+            if parameterSets[key] != unit {
+                parameterSets[key] = unit
+                format = nil
+                waitingForKeyframe = true
+            }
+        }
+        if let format { return format }
+        let required = next == .hevc ? [32, 33, 34] : [7, 8]
+        let buffers = required.compactMap { parameterSets[$0].map { Data($0) as NSData } }
+        guard buffers.count == required.count else { return nil }
+        let status = withExtendedLifetime(buffers) {
+            let pointers = buffers.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
+            let lengths = buffers.map { $0.length }
+            if next == .hevc {
+                return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                    allocator: nil, parameterSetCount: pointers.count, parameterSetPointers: pointers,
+                    parameterSetSizes: lengths, nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &format)
+            }
+            return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                allocator: nil, parameterSetCount: pointers.count, parameterSetPointers: pointers,
+                parameterSetSizes: lengths, nalUnitHeaderLength: 4, formatDescriptionOut: &format)
+        }
+        guard status == noErr, let format else {
+            problem?("The camera sent a video format the decoder could not open (code " + String(status) + ").")
+            return nil
+        }
+        let size = CMVideoFormatDescriptionGetDimensions(format)
+        reportFormat?("\(size.width) ? \(size.height) ? " + (next == .hevc ? "HEVC" : "H.264"))
+        return format
+    }
+
+    private static func sample(_ bytes: [UInt8], pts: Int64, format: CMVideoFormatDescription) -> CMSampleBuffer? {
+        guard !bytes.isEmpty else { return nil }
+        var block: CMBlockBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: bytes.count,
+            blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0, dataLength: bytes.count,
+            flags: 0, blockBufferOut: &block) == noErr, let block else { return nil }
+        let copied = bytes.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block,
+                                          offsetIntoDestination: 0, dataLength: raw.count)
+        }
+        guard copied == noErr else { return nil }
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMTime(value: pts, timescale: 1_000_000),
+                                        decodeTimeStamp: .invalid)
+        var size = bytes.count
+        var output: CMSampleBuffer?
+        guard CMSampleBufferCreateReady(allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: 1,
+                sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 1, sampleSizeArray: &size,
+                sampleBufferOut: &output) == noErr, let output,
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(output, createIfNecessary: true) else { return nil }
+        let first = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+        CFDictionarySetValue(first, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                             Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        return output
+    }
+}
+
+private final class VideoSurface: UIView {
+    var display: AVSampleBufferDisplayLayer? {
+        didSet {
+            oldValue?.removeFromSuperlayer()
+            if let display { layer.addSublayer(display); setNeedsLayout() }
+        }
+    }
+    override func layoutSubviews() { super.layoutSubviews(); display?.frame = bounds }
+}
+
+private struct LiveSurface: UIViewRepresentable {
+    let display: AVSampleBufferDisplayLayer
+    func makeUIView(context: Context) -> VideoSurface {
+        let view = VideoSurface()
+        view.backgroundColor = .black
+        view.display = display
+        return view
+    }
+    func updateUIView(_ view: VideoSurface, context: Context) {}
+}
+
+@MainActor
+struct LiveView: View {
+    @ObservedObject var preview: GlassesLivePreview
+    @Environment(\.scenePhase) private var scenePhase
+    var body: some View {
+        Form {
+            Section {
+                LiveSurface(display: preview.display.layer)
+                    .aspectRatio(9 / 16, contentMode: .fit)
+                    .frame(maxHeight: 340, alignment: .center)
+                    .accessibilityLabel("Glasses camera preview")
+                Text(preview.message).font(.footnote)
+                if !preview.receivedFormat.isEmpty { LabeledContent("Received format", value: preview.receivedFormat) }
+                if preview.active {
+                    Button("Stop live view") { Task { await preview.stop() } }
+                } else {
+                    Button("Start live view") { preview.start() }.disabled(!preview.attached)
+                }
+            }
+            Section("Connection") {
+                LabeledContent("Route", value: "Bluetooth")
+                Label("Glasses hotspot", systemImage: "wifi").disabled(true).foregroundStyle(.secondary)
+                Text("This build lacks the Hotspot Configuration entitlement. Bluetooth video requires a streaming session on the glasses.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Section("Stream quality") {
+                Toggle("Auto quality", isOn: $preview.autoQuality)
+                Group {
+                    Picker("Resolution", selection: $preview.quality) {
+                        Text("Full HD · 1080 × 1920").tag(MediaStreamQuality.Quality.fullHD)
+                        Text("High · 720 × 1280").tag(MediaStreamQuality.Quality.high)
+                        Text("Medium · 504 × 896").tag(MediaStreamQuality.Quality.medium)
+                        Text("Low · 432 × 768").tag(MediaStreamQuality.Quality.low)
+                        Text("Very low · 360 × 640").tag(MediaStreamQuality.Quality.veryLow)
+                    }
+                    Stepper("Bitrate: " + String(format: "%.1f Mbps", Double(preview.bitrate) / 1_000_000),
+                            value: $preview.bitrate, in: 500_000...6_000_000, step: 500_000)
+                    Picker("Frame rate", selection: $preview.frameRate) {
+                        ForEach([15, 24, 30], id: \.self) { rate in Text("\(rate) fps").tag(rate) }
+                    }
+                }
+                .disabled(preview.autoQuality)
+            }
+            .disabled(preview.active)
+        }
+        .navigationTitle("Live view")
+        .onDisappear { Task { await preview.stop() } }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { Task { await preview.stop() } }
+        }
+    }
+}

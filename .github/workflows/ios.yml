@@ -1,0 +1,99 @@
+# Build the Visor iOS app UNSIGNED on a hosted macOS runner, then sign and install it from Windows with
+# Sideloadly and a free Apple ID. No Mac, no paid Apple membership, no VM.
+#
+# This is also the ONLY iOS compile check: Swift on Windows cannot build for iOS (no iPhoneOS SDK, and Apple's
+# frameworks ExternalAccessory/CoreBluetooth/Security/SwiftUI exist only in that SDK).
+#
+# Free-Apple-ID signing works because ios/Visor/Visor.entitlements is EMPTY: iAP2 (UISupportedExternalAccessoryProtocols),
+# Bluetooth, background modes and file sharing are Info.plist keys, not entitlements.
+#
+# After a run: download the `Visor-unsigned-ipa` artifact, open it in Sideloadly, sign in with the Apple ID, keep
+# bundle id com.danielsaunders.visor (or let Sideloadly make it unique), install. Free-ID apps expire after 7 days.
+
+name: iOS unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ios/**"
+      - "VisorCore/Package.swift"
+      - "VisorCore/Package.resolved"
+      - "VisorCore/Sources/VisorCore/**"
+      - ".github/workflows/ios.yml"
+
+concurrency:
+  group: ios-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # arm64 macOS runners were short on 2 Dec 2026 (job never acquired); race three runner types.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pick the newest Xcode
+        run: |
+          X=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$X/Contents/Developer"
+          xcodebuild -version
+          swift --version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      # Fast Darwin check of the shared core before the app: catches Windows-only assumptions in VisorCore.
+      - name: Compile VisorCore on the macOS host
+        working-directory: VisorCore
+        run: swift build --target VisorCore -j 4
+
+      - name: Generate the Xcode project
+        working-directory: ios
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          plutil -lint Visor/Info.plist Visor/Visor.entitlements
+
+      - name: Build unsigned (device arm64)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project ios/Visor.xcodeproj \
+            -scheme Visor \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO \
+            build
+
+      - name: Package Payload/ into an IPA
+        run: |
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          test -n "$APP" || { echo "no .app built"; exit 1; }
+          # The protocol string and background modes must survive into the built bundle.
+          plutil -p "$APP/Info.plist" | grep -q "com.meta.ar.wearable"
+          plutil -p "$APP/Info.plist" | grep -q "external-accessory"
+          rm -rf ipa && mkdir -p ipa/Payload
+          cp -R "$APP" ipa/Payload/
+          (cd ipa && zip -qry ../Visor-unsigned.ipa Payload)
+          ls -la Visor-unsigned.ipa
+          shasum -a 256 Visor-unsigned.ipa | tee Visor-unsigned.ipa.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Visor-unsigned-ipa-${{ matrix.os }}
+          path: |
+            Visor-unsigned.ipa
+            Visor-unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30
