@@ -56,6 +56,8 @@ final class RemoteControl {
             if model.link != "READY" { model.connect() }
             for _ in 0..<40 where model.link != "READY" { try? await Task.sleep(nanoseconds: 500_000_000) }
             note("link \(model.link) route \(live.route.rawValue)")
+            model.showLiveTab = true
+            try? await Task.sleep(nanoseconds: 700_000_000)
             live.start()
             let seconds = cmd["seconds"] as? Int ?? 40
             var seen = 0
@@ -64,10 +66,24 @@ final class RemoteControl {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 for s in live.trail.dropFirst(seen) { note("trail: " + s) }
                 seen = live.trail.count
-                if !live.receivedFormat.isEmpty { note("VIDEO: \(live.receivedFormat)"); break }
+                if !live.receivedFormat.isEmpty, live.framesShown > 0 { note("VIDEO: \(live.receivedFormat)"); break }
                 idle = live.active ? 0 : idle + 1
                 if idle >= 6 { break }
             }
+            if live.framesShown > 0, let start = live.sessionStartedAt, let first = live.firstFrameAt {
+                note(String(format: "first frame %.2fs after start", first.timeIntervalSince(start)))
+                let hold = cmd["hold"] as? Int ?? 8
+                let f0 = live.framesShown, t0 = Date()
+                try? await Task.sleep(nanoseconds: UInt64(hold) * 1_000_000_000)
+                let fps = Double(live.framesShown - f0) / Date().timeIntervalSince(t0)
+                note(String(format: "FRAMES: %d shown, %.1f fps over %ds, decoder failures %d, link %@",
+                            live.framesShown, fps, hold, live.decoderFailures, model.link))
+                if let shot = live.snapshot() {
+                    let name = "frame-\(Int(Date().timeIntervalSince1970)).jpg"
+                    try? shot.jpeg.write(to: folder.appendingPathComponent(name))
+                    note(String(format: "SNAPSHOT: %@ %@ mean brightness %.0f/255, %d bytes", name, shot.size, shot.luma, shot.jpeg.count))
+                } else { note("SNAPSHOT: none (layer shows no picture)") }
+            } else { note("FRAMES: 0 shown") }
             note("message: \(live.message) active \(live.active) running route \(live.current.rawValue) format \(live.receivedFormat)")
             if cmd["keep"] as? Bool != true { await live.stop() }
         case "sweep":

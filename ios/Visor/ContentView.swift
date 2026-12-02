@@ -24,6 +24,9 @@ struct ContentView: View {
         }
         .tint(accent)
         .preferredColorScheme(.dark)
+        .onChange(of: model.showLiveTab) { _, show in
+            if show { tab = .live; model.showLiveTab = false }
+        }
     }
 
     private var home: some View {

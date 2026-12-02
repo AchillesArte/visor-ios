@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import CoreImage
 import VisorCore
 
 @MainActor
@@ -49,6 +50,11 @@ final class GlassesLivePreview: ObservableObject {
     }
 
     fileprivate let display = PreviewDecoder()
+    var framesShown: Int { display.enqueued }
+    var decoderFailures: Int { display.decoderFailures }
+    var firstFrameAt: Date? { display.firstFrameAt }
+    var sessionStartedAt: Date? { startedAt }
+    func snapshot() -> (jpeg: Data, size: String, luma: Double)? { display.snapshot() }
     lazy var receiver = MediaStreamReceiver(onEvent: { [weak self] event in
         switch event {
         case .video: break
@@ -214,10 +220,32 @@ fileprivate final class PreviewDecoder {
     private var parameterSets = [Int: [UInt8]]()
     private var format: CMVideoFormatDescription?
     private var waitingForKeyframe = true
+    /// Proof that pictures reach the screen: samples handed to the display layer, and when the first one arrived.
+    private(set) var enqueued = 0
+    private(set) var decoderFailures = 0
+    private(set) var firstFrameAt: Date?
 
     init() { layer.videoGravity = .resizeAspect }
 
+    /// The frame the layer is showing now, as JPEG, with its size and mean brightness (0-255).
+    func snapshot() -> (jpeg: Data, size: String, luma: Double)? {
+        guard #available(iOS 18.0, *), let buffer = layer.sampleBufferRenderer.copyDisplayedPixelBuffer() else { return nil }
+        let image = CIImage(cvPixelBuffer: buffer)
+        let context = CIContext()
+        let mean = image.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: image.extent)])
+        var pixel = [UInt8](repeating: 0, count: 4)
+        context.render(mean, toBitmap: &pixel, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                       format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        let luma = 0.299 * Double(pixel[0]) + 0.587 * Double(pixel[1]) + 0.114 * Double(pixel[2])
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let jpeg = context.jpegRepresentation(of: image, colorSpace: space, options: [:]) else { return nil }
+        return (jpeg, "\(Int(image.extent.width))x\(Int(image.extent.height))", luma)
+    }
+
     func reset() {
+        enqueued = 0
+        decoderFailures = 0
+        firstFrameAt = nil
         layer.flushAndRemoveImage()
         codec = nil
         format = nil
@@ -240,6 +268,7 @@ fileprivate final class PreviewDecoder {
                 return
             }
             if layer.status == .failed {
+                decoderFailures += 1
                 problem?("The video decoder lost the frame sequence. Waiting for a keyframe.")
                 layer.flush()
                 waitingForKeyframe = true
@@ -257,6 +286,8 @@ fileprivate final class PreviewDecoder {
             }
             guard let sample = Self.sample(payload, pts: pts, format: format) else { return }
             layer.enqueue(sample)
+            enqueued += 1
+            if firstFrameAt == nil { firstFrameAt = Date() }
             waitingForKeyframe = false
         default: break
         }

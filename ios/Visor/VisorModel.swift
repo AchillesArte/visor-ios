@@ -36,6 +36,8 @@ final class VisorModel: ObservableObject {
     private(set) var conn: GlassesConnection?
     private(set) var settings: GlassesSettings?
     let livePreview = GlassesLivePreview()
+    /// Set by remote tests so the Live tab is on screen while frames arrive.
+    @Published var showLiveTab = false
     let assistant = PhoneAssistant()
     private var log: CaptureLog?
     private var store: FileIdentityStore?
