@@ -32,6 +32,18 @@ struct PersonalNetwork: Codable {
         kSecAttrAccount as String: "network"
     ]
 
+    /// The Windows helper can drop Documents/personal-hotspot.json ({"name","password"}) over USB.
+    /// Import it once into Keychain, then delete the plain file whatever the outcome.
+    static func importDropped() -> Self? {
+        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("personal-hotspot.json")
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        defer { try? FileManager.default.removeItem(at: url) }
+        guard let network = try? JSONDecoder().decode(Self.self, from: data), network.valid,
+              (try? network.save()) != nil else { return nil }
+        return network
+    }
+
     static func saved() -> Self? {
         var query = key
         query[kSecReturnData as String] = true

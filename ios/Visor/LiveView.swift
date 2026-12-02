@@ -22,6 +22,17 @@ final class GlassesLivePreview: ObservableObject {
     @Published private(set) var settingsMessage = ""
     private var manual: ManualHotspot?
 
+    init() {
+        if let dropped = PersonalNetwork.importDropped() {
+            network = dropped
+            route = .personal
+            UserDefaults.standard.set(PreviewRoute.personal.rawValue, forKey: "previewRoute")
+            settingsMessage = "Imported “\(dropped.name)” from the PC. Live view now uses this iPhone’s hotspot."
+        } else if UserDefaults.standard.string(forKey: "previewRoute") == nil, network.valid {
+            route = .personal
+        }
+    }
+
     func joined() { manual?.confirmed = true }
 
     @discardableResult func saveNetwork() -> Bool {
