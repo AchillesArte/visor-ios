@@ -171,6 +171,8 @@ final class VisorModel: ObservableObject {
         self.hearing = hearing
         focus.hearing = hearing
         assistant.focus.hearing = hearing
+        assistant.vision.media = media
+        assistant.vision.connection = conn
         let settings = GlassesSettings(conn, drive)
         livePreview.attach(conn, store: store, hosts: factory)
         self.conn = conn; self.settings = settings

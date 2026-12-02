@@ -4,6 +4,7 @@ import VisorCore
 
 @MainActor
 final class PhoneAssistant: ObservableObject, Responder {
+    let vision = PhoneVision()
     let focus = PhoneVoiceFocus()
     @Published var enabled = true {
         didSet {
@@ -202,6 +203,7 @@ final class PhoneAssistant: ObservableObject, Responder {
             guard !words.isEmpty else { throw PhoneError("No question was recognised.") }
             let answer: String
             if let local = try await focus.answer(words) { answer = local }
+            else if let visual = try await vision.answer(words) { answer = visual }
             else { answer = try await ChatGptSession.shared.ask(words) }
             try Task.checkCancellation()
             let speech = try await PhoneSpeech.encode(String(answer.prefix(1000)))
