@@ -126,6 +126,11 @@ final class VisorModel: ObservableObject {
         catch { say("identity backup failed (\(error)); not connecting without one"); return false }
     }
 
+    private func connectionError(_ message: String) {
+        reason = message
+        status.recordError(message)
+    }
+
     func connect() {
         autoConnectPaused = false
         guard conn == nil else {
@@ -133,22 +138,22 @@ final class VisorModel: ObservableObject {
             return
         }
         guard let store else {
-            reason = "The identity Keychain is unavailable."
+            connectionError("The identity Keychain is unavailable.")
             return
         }
         let bundle: IdentityBundle
         do {
             guard let chosen = try store.chosen() else {
-                reason = "No owner identity is set up on this iPhone."
+                connectionError("No owner identity is set up on this iPhone.")
                 return
             }
             bundle = chosen
         } catch {
-            reason = "The saved owner identity could not be read."
+            connectionError("The saved owner identity could not be read.")
             return
         }
         guard backupIdentity() else {
-            reason = "The identity backup failed. See the log for details."
+            connectionError("The identity backup failed. See the log for details.")
             return
         }
         reason = "Opening the glasses connection?"
