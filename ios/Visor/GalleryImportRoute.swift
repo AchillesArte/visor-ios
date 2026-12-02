@@ -36,8 +36,8 @@ final class GalleryImportRoute {
         self.report = report
     }
 
-    func transfer<T>(_ fetch: () async throws -> T) async throws -> T {
-        if !prepared { try await prepare() }
+    func transfer<T>(queueForWifi: () throws -> Void = {}, _ fetch: () async throws -> T) async throws -> T {
+        if !prepared { try await prepare(queueForWifi) }
         try Task.checkCancellation()
         do { return try await fetch() }
         catch let error as GalleryTransportError {
@@ -48,7 +48,7 @@ final class GalleryImportRoute {
         }
     }
 
-    private func prepare() async throws {
+    private func prepare(_ queueForWifi: () throws -> Void) async throws {
         prepared = true
         if isWifi() { report("Wi-Fi"); return }
         guard preferWifi, let path else {
@@ -58,6 +58,7 @@ final class GalleryImportRoute {
         report("Connecting over Wi-Fi…")
         ownsPath = true
         do {
+            try queueForWifi()
             try await path.ensureJoined()
             try Task.checkCancellation()
             guard isWifi() else { throw GalleryTransportError(message: "Wi-Fi transport unavailable.") }

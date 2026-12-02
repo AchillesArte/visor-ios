@@ -232,7 +232,15 @@ final class MediaModel: ObservableObject {
             .first(where: { $0.deletingPathExtension().lastPathComponent == key }),
            let length = try? existing.resourceValues(forKeys: [.fileSizeKey]).fileSize,
            asset.size > 0, Int64(length) == asset.size { return existing }
-        return try await route.transfer { try await self.fetch(conn, capture, asset, original: true, cacheKey: key) }
+        var queuedForWifi = false
+        return try await route.transfer(queueForWifi: {
+            try Task.checkCancellation()
+            conn.submit { try await CaptureService.requestCapture($0, handle: capture.handle, linkType: 2) }
+            queuedForWifi = true
+        }) {
+            try await self.fetch(conn, capture, asset, original: true, cacheKey: key,
+                                 alreadyRequested: queuedForWifi && conn.onAddedWifi)
+        }
     }
 
     func deleteFromGlasses(_ handles: [String]) {
@@ -261,11 +269,13 @@ final class MediaModel: ObservableObject {
     }
 
     private func fetch(_ conn: GlassesConnection, _ capture: Capture, _ asset: CaptureAsset,
-                       original: Bool, cacheKey: String? = nil) async throws -> URL {
+                       original: Bool, cacheKey: String? = nil, alreadyRequested: Bool = false) async throws -> URL {
         let linkType = conn.onAddedWifi ? 2 : 1
-        conn.submit { dx in
-            if original { try await CaptureService.requestCapture(dx, handle: capture.handle, linkType: linkType) }
-            else { try await CaptureService.requestAsset(dx, handle: capture.handle, assetId: asset.id) }
+        if !alreadyRequested {
+            conn.submit { dx in
+                if original { try await CaptureService.requestCapture(dx, handle: capture.handle, linkType: linkType) }
+                else { try await CaptureService.requestAsset(dx, handle: capture.handle, assetId: asset.id) }
+            }
         }
         do {
             var deadline = Date().addingTimeInterval(original ? 120 : 20)

@@ -31,8 +31,12 @@ private func check(_ passed: Bool, line: Int = #line) {
 private struct GalleryImportRouteChecks {
     @MainActor static func main() async throws {
         let path = TestPath(), wifi = path.route()
-        let first = try await wifi.transfer { path.wifi }
-        let second = try await wifi.transfer { path.wifi }
+        var queued = 0
+        let first = try await wifi.transfer(queueForWifi: {
+            check(path.joins == 0)
+            queued += 1
+        }) { path.wifi && queued == 1 }
+        let second = try await wifi.transfer(queueForWifi: { queued += 1 }) { path.wifi && queued == 1 }
         await wifi.release()
         check(first && second && path.joins == 1 && path.releases == 1)
 
