@@ -173,6 +173,13 @@ private func openSocket(_ host: String, _ port: Int, _ millis: Int) throws -> So
         #else
         if s < 0 { lastError = "socket failed (\(errno))"; ai = a.pointee.ai_next; continue }
         // A non-blocking connect bounded by poll(): a blocking connect can ignore SO_SNDTIMEO and wait ~75 s.
+        #if canImport(Darwin)
+        // iOS does not route a plain socket to a Personal Hotspot client: pin it to the interface whose subnet holds the host.
+        if a.pointee.ai_family == AF_INET, let index = interfaceIndex(for: a.pointee.ai_addr) {
+            var idx = index
+            setsockopt(s, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
+        }
+        #endif
         let flags = fcntl(s, F_GETFL, 0)
         _ = fcntl(s, F_SETFL, flags | O_NONBLOCK)
         var rc = connect(s, a.pointee.ai_addr, a.pointee.ai_addrlen)
@@ -201,5 +208,27 @@ private func openSocket(_ host: String, _ port: Int, _ millis: Int) throws -> So
     }
     throw SocketError(lastError)
 }
+
+#if canImport(Darwin)
+/// The index of the IPv4 interface on the same subnet as `target`, or nil.
+private func interfaceIndex(for target: UnsafePointer<sockaddr>) -> UInt32? {
+    let want = target.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+    var list: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&list) == 0, let first = list else { return nil }
+    defer { freeifaddrs(list) }
+    var p: UnsafeMutablePointer<ifaddrs>? = first
+    while let i = p {
+        defer { p = i.pointee.ifa_next }
+        guard let addr = i.pointee.ifa_addr, let mask = i.pointee.ifa_netmask, addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+        let a = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+        let m = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+        if m != 0, m != 0xFFFF_FFFF, a & m == want & m, a != want {
+            let index = if_nametoindex(i.pointee.ifa_name)
+            if index != 0 { return index }
+        }
+    }
+    return nil
+}
+#endif
 
 private struct SocketError: Error { let text: String; init(_ t: String) { text = t } }
