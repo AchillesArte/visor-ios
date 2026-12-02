@@ -20,6 +20,10 @@ final class GlassesLivePreview: ObservableObject {
     @Published private(set) var joining: MediaWifi.Credentials?
     @Published private(set) var hotspotAddress: String?
     @Published private(set) var settingsMessage = ""
+    /// Every step of the current start, with seconds since Start. Shown under the preview and written to the capture log.
+    @Published private(set) var trail: [String] = []
+    var diagnostics: ((String) -> Void)?
+    private var startedAt = Date()
     private var manual: ManualHotspot?
 
     init() {
@@ -93,7 +97,22 @@ final class GlassesLivePreview: ObservableObject {
         })
         session = stream
         active = true
-        message = "Starting the glasses camera…"
+        trail = []
+        startedAt = Date()
+        message = route == .personal ? "Asking the glasses to join “\(network.name)”…" : "Starting the glasses camera…"
+        note("Start: route \(route.rawValue), \(quality), \(bitrate / 1000) kbps, \(frameRate) fps"
+             + (hotspotAddress.map { ", this iPhone's hotspot address \($0)" } ?? ", no hotspot address found on this iPhone"))
+        _ = stream.notes.observe { [weak self, weak stream] text in
+            Task { @MainActor in
+                guard let self, let stream, self.session === stream else { return }
+                self.note(text)
+                if text.hasPrefix("Join reply"), self.route == .personal, let mine = self.hotspotAddress,
+                   let theirs = text.components(separatedBy: "address ").last?.components(separatedBy: ",").first,
+                   !Self.sameSubnet(mine, theirs) {
+                    self.note("Warning: the glasses reported \(theirs), which is not on this iPhone's hotspot (\(mine)). They may still be on another Wi-Fi network.")
+                }
+            }
+        }
         display.needKeyframe = { [weak stream] in stream?.requestKeyframe() }
         receivedFormat = ""
         display.reportFormat = { [weak self] info in self?.receivedFormat = info }
@@ -101,11 +120,14 @@ final class GlassesLivePreview: ObservableObject {
         _ = stream.statuses.observe { [weak self, weak stream] status in
             Task { @MainActor in
                 guard let self, let stream, self.session === stream, !self.stopping else { return }
+                self.note("Phase: \(status.phase)" + (status.problem.map { " (\($0.rawValue))" } ?? ""))
                 switch status.phase {
+                case .glasses: self.message = "The glasses joined. Opening the video link…"
+                case .camera: self.message = "Starting the glasses camera…"
                 case .failed:
                     let problem = status.problem == .notServed && self.route == .bluetooth
                         ? "The glasses refused Bluetooth video. Start Live AI on the glasses, then try again."
-                        : "Stream failed: " + (status.problem?.rawValue ?? "unknown reason")
+                        : Self.explain(status.problem, trail: self.trail)
                     await self.stop()
                     self.message = problem
                 case .running: self.message = "Receiving video"
@@ -116,6 +138,31 @@ final class GlassesLivePreview: ObservableObject {
         }
         stream.start(.init(mode: .camera, route: route.streamRoute, quality: quality, bitrate: bitrate,
                            frameRate: frameRate, autoQuality: autoQuality))
+    }
+
+    private func note(_ text: String) {
+        let line = String(format: "%5.1fs ", Date().timeIntervalSince(startedAt)) + text
+        trail.append(line)
+        if trail.count > 60 { trail.removeFirst(trail.count - 60) }
+        diagnostics?("live: " + text)
+    }
+
+    static func sameSubnet(_ a: String, _ b: String) -> Bool {
+        let x = a.split(separator: "."), y = b.split(separator: ".")
+        return x.count == 4 && y.count == 4 && Array(x.prefix(3)) == Array(y.prefix(3))
+    }
+
+    static func explain(_ problem: MediaLiveProblem?, trail: [String]) -> String {
+        switch problem {
+        case .joinFailed?: return "The glasses could not join the hotspot. Keep Settings › Personal Hotspot open with Allow Others to Join on, then try again."
+        case .sessionFailed?:
+            if trail.contains(where: { $0.contains("not on this iPhone's hotspot") }) {
+                return "The glasses are on a different Wi-Fi network from this iPhone's hotspot, so the video link could not open."
+            }
+            return "The glasses joined, but the video link did not open. Check Settings › Privacy › Local Network › Visor is on, then try again."
+        case .noVideo?: return "The camera started but sent no video."
+        default: return "Stream failed: " + (problem?.rawValue ?? "unknown reason")
+        }
     }
 
     func stop() async {
@@ -285,6 +332,13 @@ struct LiveView: View {
                     .frame(maxHeight: 340, alignment: .center)
                     .accessibilityLabel("Glasses camera preview")
                 Text(preview.message).font(.footnote)
+                if !preview.trail.isEmpty {
+                    DisclosureGroup("Steps (\(preview.trail.count))") {
+                        ForEach(Array(preview.trail.enumerated()), id: \.offset) { _, line in
+                            Text(line).font(.caption2.monospaced()).textSelection(.enabled)
+                        }
+                    }
+                }
                 if !preview.receivedFormat.isEmpty { LabeledContent("Received format", value: preview.receivedFormat) }
                 if preview.active {
                     Button("Stop live view") { Task { await preview.stop() } }

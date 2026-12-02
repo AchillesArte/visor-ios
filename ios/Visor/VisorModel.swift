@@ -175,7 +175,9 @@ final class VisorModel: ObservableObject {
                     case .iap2: return ExternalAccessoryLink.transport(wireLog: log, tap: log)
                     case .l2cap: return L2capLink.transport(wireLog: log, tap: log, notes: { log.say("LE: \($0)") })
                     }
-                case let .wifi(h, p): return TcpTransport(host: h, port: p)
+                case let .wifi(h, p):
+                    log.say("wifi: dial \(h):\(p)")
+                    return TcpTransport(host: h, port: p, wireLog: log)
                 }
             },
             responders: [SVC_RLDRIVE: drive, Oxide.SVC_ASSISTANT: assistant, 31337: focus,
@@ -191,6 +193,7 @@ final class VisorModel: ObservableObject {
         assistant.vision.connection = conn
         let settings = GlassesSettings(conn, drive)
         livePreview.attach(conn, store: store, hosts: factory)
+        livePreview.diagnostics = { [weak log] text in log?.say(text) }
         self.conn = conn; self.settings = settings
 
         _ = conn.stateUpdates.observe { [weak self, weak conn] s in

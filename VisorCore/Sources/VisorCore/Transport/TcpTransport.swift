@@ -172,16 +172,29 @@ private func openSocket(_ host: String, _ port: Int, _ millis: Int) throws -> So
         closesocket(s)
         #else
         if s < 0 { lastError = "socket failed (\(errno))"; ai = a.pointee.ai_next; continue }
-        var tv = timeval(tv_sec: millis / 1000, tv_usec: Int32((millis % 1000) * 1000))
-        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        if connect(s, a.pointee.ai_addr, a.pointee.ai_addrlen) == 0 {
-            tv = timeval(tv_sec: 0, tv_usec: 0)
-            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        // A non-blocking connect bounded by poll(): a blocking connect can ignore SO_SNDTIMEO and wait ~75 s.
+        let flags = fcntl(s, F_GETFL, 0)
+        _ = fcntl(s, F_SETFL, flags | O_NONBLOCK)
+        var rc = connect(s, a.pointee.ai_addr, a.pointee.ai_addrlen)
+        var err: Int32 = rc == 0 ? 0 : errno
+        if rc != 0, err == EINPROGRESS {
+            var pfd = pollfd(fd: s, events: Int16(POLLOUT), revents: 0)
+            rc = poll(&pfd, 1, Int32(millis))
+            if rc == 1 {
+                var len = socklen_t(MemoryLayout<Int32>.size)
+                err = 0
+                getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len)
+            } else {
+                err = rc == 0 ? ETIMEDOUT : errno
+            }
+        }
+        if err == 0 {
+            _ = fcntl(s, F_SETFL, flags & ~O_NONBLOCK)
             var one: Int32 = 1
             setsockopt(s, Int32(IPPROTO_TCP), TCP_NODELAY, &one, socklen_t(4))
             return s
         }
-        lastError = "connect failed (\(errno))"
+        lastError = err == ETIMEDOUT ? "connect timed out" : "connect failed (errno \(err): \(String(cString: strerror(err))))"
         close(s)
         #endif
         ai = a.pointee.ai_next

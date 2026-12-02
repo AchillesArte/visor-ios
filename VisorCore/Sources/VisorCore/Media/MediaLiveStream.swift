@@ -214,6 +214,7 @@ public struct MediaLiveHealth: Equatable {
         }
         try Task.checkCancellation()
         if live, status.phase != .restarting { status = MediaLiveStatus(.glasses) }
+        notes.emit("Opening the Wi-Fi link to the glasses at \(endpoint.0):\(endpoint.1)")
         wifiGeneration += 1
         let generation = wifiGeneration
         let session = try dial(endpoint.0, endpoint.1, hosted) { [weak self] event in
@@ -223,7 +224,12 @@ public struct MediaLiveHealth: Equatable {
         wifi = session
         let role = live ? "the live view runs" : "a transfer runs"
         await platform.pauseBluetooth("Paused while \(role) over Wi-Fi")
-        guard await session.waitUntilReady(timeout: 45_000) else { throw MediaLiveProblem.sessionFailed }
+        let dialled = now()
+        guard await session.waitUntilReady(timeout: 25_000) else {
+            notes.emit("The Wi-Fi link to \(endpoint.0):\(endpoint.1) was not ready after 25 s")
+            throw MediaLiveProblem.sessionFailed
+        }
+        notes.emit("Wi-Fi link ready after \(now() - dialled) ms")
         try Task.checkCancellation()
         keepalive = Task { [weak self] in await self?.keepAlive(session) }
     }
@@ -246,6 +252,7 @@ public struct MediaLiveHealth: Equatable {
                 .init(MediaWifi.service, MediaWifi.joinAccessPoint, packet), replyType: MediaWifi.joinResult,
                 nonce: nil, timeout: 45_000) else { break }
             let result = try MediaWifi.decodeJoin(bytes)
+            notes.emit("Join reply: \(result.statusName), address \(result.address ?? "none"), port \(result.port)")
             if result.ok, let address = result.address { return (address, result.port) }
             notes.emit("The glasses could not join Wi-Fi Direct (\(result.statusName))")
         }
@@ -270,6 +277,7 @@ public struct MediaLiveHealth: Equatable {
     private var cameraSession: any MediaLiveSession { wifi ?? platform.bluetooth }
 
     private func startCamera(_ options: MediaLiveOptions) async throws {
+        notes.emit("Starting the camera app on the glasses")
         let ai = options.mode == .liveAI
         // A 0xC001 for svc51350 after this point, with no answer, means the glasses do not serve the stream here.
         refusedAtStart = cameraSession.notServed(SVC_MEDIA_STREAMING_CONTROL)
@@ -290,7 +298,8 @@ public struct MediaLiveHealth: Equatable {
         _ = try await ask(.configureAudioStreamRequest, reply: .configureAudioStreamResponse) {
             try MediaStreamProto.configureAudio(nonce: $0, enabled: !ai)
         }
-        _ = try await sendControl(.start)
+        let answer = try await sendControl(.start)
+        notes.emit("Stream start answered: \(answer.map(String.init) ?? "no reply")")
         monitor.commandedAt = now()
     }
 
@@ -341,10 +350,14 @@ public struct MediaLiveHealth: Equatable {
 
     public func handleWifiEvent(_ event: SessionEvent) {
         guard wifi != nil else { return }
+        if case let .linkStateChanged(state, reason) = event {
+            notes.emit("Wi-Fi link \(state)" + (reason.isEmpty ? "" : ": \(reason)"))
+        }
         switch event {
         case .linkStateChanged(.lost, _), .linkStateChanged(.disconnected, _): wifiLost = true
         case .serviceData(SVC_PEER_BUILD_INFO, MT_PEER_DEVICE_INFO, _): lastKeepaliveReply = now()
         case let .protocolError(detail): notes.emit("Wi-Fi: \(detail)")
+        case let .connectFailed(failure): notes.emit("Wi-Fi connect failed: \(failure)")
         default: break
         }
     }
@@ -461,7 +474,7 @@ public struct MediaLiveHealth: Equatable {
             await previousHandoff?.value
             await self.cancelCameraTasks()
             if self.wifi != nil || (self.options?.route == .bluetooth && self.platform.bluetoothReady) {
-                _ = try? await self.sendControl(.stop)
+                await bounded(3_000) { [weak self] in _ = try? await self?.sendControl(.stop) }
             }
             await self.tearDownWifi()
             self.running = false
@@ -488,16 +501,19 @@ public struct MediaLiveHealth: Equatable {
         if let session {
             if !wifiLost {
                 let type = hosted ? MediaWifi.destroySoftAP : MediaWifi.leaveAccessPoint
-                try? await session.send(.init(MediaWifi.service, type))
+                await bounded(2_000) { try? await session.send(.init(MediaWifi.service, type)) }
                 try? await delay(300)
             }
-            await session.stop()
+            await bounded(3_000) { await session.stop() }
         }
         await group?.remove()
         group = nil
         if usedSoftAP { await platform.leaveSoftAP() }
         if session != nil { platform.resumeBluetooth() }
-        if hosted { try? await platform.bluetooth.send(.init(MediaWifi.service, MediaWifi.destroySoftAP)) }
+        if hosted {
+            let bluetooth = platform.bluetooth
+            await bounded(2_000) { try? await bluetooth.send(.init(MediaWifi.service, MediaWifi.destroySoftAP)) }
+        }
         hosted = false
         usedSoftAP = false
     }
@@ -548,4 +564,26 @@ private extension MediaStreamQuality.Quality {
         case .veryLow: return (360, 640)
         }
     }
+}
+
+/// Waits for [body] at most [millis], then returns even if [body] ignores cancellation (a blocked socket send).
+/// Teardown must always finish, or the stop button and the next start hang behind it.
+@MainActor func bounded(_ millis: Int64, _ body: @escaping @MainActor () async -> Void) async {
+    let once = OnceGate()
+    await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+        Task { @MainActor in
+            await body()
+            if once.open() { done.resume() }
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: UInt64(max(0, millis)) * 1_000_000)
+            if once.open() { done.resume() }
+        }
+    }
+}
+
+final class OnceGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var used = false
+    func open() -> Bool { lock.withLock { if used { return false }; used = true; return true } }
 }
