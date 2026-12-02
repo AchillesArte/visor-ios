@@ -184,8 +184,8 @@ final class MediaModel: ObservableObject {
 
     private func path(_ conn: GlassesConnection) -> (any WifiPathProvider)? {
         if let wifiPath { return wifiPath }
-        guard !wifiName.isEmpty else { return nil }
-        return GalleryWifiPath(connection: conn, credentials: .init(ssid: wifiName, passphrase: wifiPassword))
+        let network = wifiName.isEmpty ? GalleryWifiPath.savedNetwork() : MediaWifi.Credentials(ssid: wifiName, passphrase: wifiPassword)
+        return network.map { GalleryWifiPath(connection: conn, credentials: $0) }
     }
 
     func importCaptures(_ items: [Capture], save: Bool = false) {

@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import VisorCore
 
 enum GalleryWifiError: LocalizedError {
@@ -20,6 +21,24 @@ final class GalleryWifiPath: WifiPathProvider {
     init(connection: GlassesConnection, credentials: MediaWifi.Credentials) {
         self.connection = connection
         self.credentials = credentials
+    }
+
+    /// Reads the same device-local Keychain entry as Personal Hotspot settings.
+    static func savedNetwork() -> MediaWifi.Credentials? {
+        struct Network: Decodable { let name: String; let password: String }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "visor.personal-hotspot",
+            kSecAttrAccount as String: "network",
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var value: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &value) == errSecSuccess,
+              let data = value as? Data,
+              let entry = try? JSONDecoder().decode(Network.self, from: data),
+              !entry.name.isEmpty else { return nil }
+        return .init(ssid: entry.name, passphrase: entry.password)
     }
 
     func ensureJoined() async throws {

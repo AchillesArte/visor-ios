@@ -83,11 +83,11 @@ struct MediaView: View {
         Toggle("Import over Wi-Fi when available", isOn: $media.prefersWifi)
             .disabled(media.busy)
         if media.prefersWifi && media.wifiPath == nil {
-            DisclosureGroup("Wi-Fi network for this session") {
+            DisclosureGroup("Use a different Wi-Fi network") {
                 TextField("Network or Personal Hotspot name", text: $media.wifiName)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                 SecureField("Wi-Fi password", text: $media.wifiPassword)
-                Text("Use the network this iPhone is on, or enable Personal Hotspot.").font(.caption)
+                Text("Leave blank to use your saved Personal Hotspot. For this session only, you can enter the Wi-Fi network your iPhone is on.").font(.caption)
             }.disabled(media.busy)
         }
         if !media.captures.isEmpty {
