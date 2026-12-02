@@ -6,6 +6,12 @@ struct MediaView: View {
     @ObservedObject var media: MediaModel
     @State private var seconds = 5
 
+    @State private var selecting = false
+    @State private var selection: Set<String> = []
+    @State private var confirmDelete = false
+
+    private var selected: [Capture] { media.captures.filter { selection.contains($0.handle) } }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -20,12 +26,14 @@ struct MediaView: View {
                     Spacer()
                     Button("Refresh") { media.refresh() }.disabled(media.busy)
                 }
+                transferControls
                 if media.busy {
+                    if !media.batch.isEmpty { Text(media.batch).font(.caption) }
                     if let progress = media.progress { ProgressView(value: progress) }
                     else { ProgressView() }
                 }
                 HStack {
-                    Text(media.status).font(.subheadline).foregroundStyle(.secondary)
+                    Text([media.route, media.status].filter { !$0.isEmpty }.joined(separator: " · ")).font(.subheadline).foregroundStyle(.secondary)
                     Spacer()
                     if media.canCancel { Button("Cancel") { media.cancel() } }
                 }
@@ -38,10 +46,20 @@ struct MediaView: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 110))], spacing: 12) {
                     ForEach(media.captures, id: \.handle) { item in
                         VStack(alignment: .leading) {
-                            Button { media.load(item) } label: {
+                            Button {
+                                if selecting {
+                                    if !selection.insert(item.handle).inserted { selection.remove(item.handle) }
+                                } else { media.load(item) }
+                            } label: {
                                 VStack(alignment: .leading) {
-                                    thumbnail(item)
-                                    Text(item.isVideo ? "Import video" : "Import photo").font(.subheadline)
+                                    thumbnail(item).overlay(alignment: .topLeading) {
+                                        if selecting {
+                                            Image(systemName: selection.contains(item.handle) ? "checkmark.circle.fill" : "circle")
+                                                .symbolRenderingMode(.palette).foregroundStyle(.white, .blue)
+                                                .padding(4).background(.thinMaterial, in: Circle())
+                                        }
+                                    }
+                                    Text(selecting ? (item.isVideo ? "Video" : "Photo") : (item.isVideo ? "Import video" : "Import photo")).font(.subheadline)
                                     if let ms = item.takenAtMillis {
                                         Text(Date(timeIntervalSince1970: Double(ms) / 1000).formatted(date: .abbreviated, time: .shortened))
                                             .font(.caption).foregroundStyle(.secondary)
@@ -58,6 +76,41 @@ struct MediaView: View {
         }
         .navigationTitle("Photos and videos")
         .onAppear { if media.captures.isEmpty { media.refresh() } }
+    }
+
+    @ViewBuilder
+    private var transferControls: some View {
+        Toggle("Import over Wi-Fi when available", isOn: $media.prefersWifi)
+            .disabled(media.busy)
+        if media.prefersWifi && media.wifiPath == nil {
+            DisclosureGroup("Wi-Fi network for this session") {
+                TextField("Network or Personal Hotspot name", text: $media.wifiName)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                SecureField("Wi-Fi password", text: $media.wifiPassword)
+                Text("Use the network this iPhone is on, or enable Personal Hotspot.").font(.caption)
+            }.disabled(media.busy)
+        }
+        if !media.captures.isEmpty {
+            HStack {
+                Button(selecting ? "Done" : "Select") { selecting.toggle(); selection.removeAll() }
+                Spacer()
+                Button("Save all to Photos") { media.importCaptures(media.captures, save: true) }
+            }.disabled(media.busy)
+        }
+        if selecting {
+            HStack {
+                Button("Import selected (\(selected.count))") { media.importCaptures(selected) }
+                Spacer()
+                Button("Delete", role: .destructive) { confirmDelete = true }
+            }.disabled(media.busy || selected.isEmpty)
+            .confirmationDialog("Delete \(selected.count) from the glasses?", isPresented: $confirmDelete, titleVisibility: .visible) {
+                Button("Delete from glasses", role: .destructive) {
+                    media.deleteFromGlasses(selected.map(\.handle))
+                    selection.removeAll()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("This permanently removes the selected originals from the glasses.") }
+        }
     }
 
     @ViewBuilder
