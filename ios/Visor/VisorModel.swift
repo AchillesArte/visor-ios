@@ -177,8 +177,8 @@ final class VisorModel: ObservableObject {
                     }
                 case let .wifi(h, p):
                     log.say("wifi: dial \(h):\(p)")
-                    LocalLinkProbe.run(host: h, port: p) { log.say($0) }
-                    return TcpTransport(host: h, port: p, wireLog: log)
+                    // Network.framework, not a BSD socket: iOS does not route a plain socket to a hotspot client.
+                    return NwTcpTransport(host: h, port: p, wireLog: log) { log.say($0) }
                 }
             },
             responders: [SVC_RLDRIVE: drive, Oxide.SVC_ASSISTANT: assistant, 31337: focus,
