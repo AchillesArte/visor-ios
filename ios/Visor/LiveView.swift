@@ -235,7 +235,7 @@ fileprivate final class PreviewDecoder {
 
     /// The frame the layer is showing now, as JPEG, with its size and mean brightness (0-255).
     func snapshot() -> (jpeg: Data, size: String, luma: Double)? {
-        guard #available(iOS 18.0, *), let buffer = layer.sampleBufferRenderer.copyDisplayedPixelBuffer() else { return nil }
+        guard #available(iOS 18.0, *), let buffer = layer.sampleBufferRenderer.displayedPixelBuffer() else { return nil }
         let image = CIImage(cvPixelBuffer: buffer)
         let context = CIContext()
         let mean = image.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: image.extent)])
